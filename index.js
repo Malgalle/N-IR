@@ -14,7 +14,9 @@ const OWNER_IDS = new Set([
 ]);
 
 const KEY_CHANNEL_ID = "1578624857753649303";
-const ROTATION_INTERVAL_MS = 30 * 60 * 1000;
+const ROTATION_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 часов
+
+let lastKeyMessageId = null;
 
 function genKey() {
   const a = crypto.randomBytes(2).toString("hex").toUpperCase();
@@ -57,26 +59,50 @@ async function registerCommands(clientId) {
   }
 }
 
+async function deleteOldKeyMessage() {
+  if (!lastKeyMessageId || !KEY_CHANNEL_ID) return;
+  try {
+    const ch = await client.channels.fetch(KEY_CHANNEL_ID);
+    if (ch && ch.isTextBased()) {
+      const msg = await ch.messages.fetch(lastKeyMessageId).catch(() => null);
+      if (msg) {
+        await msg.delete().catch(err => {
+          console.error("[KEY ROTATION] Failed to delete old key message:", err.message);
+        });
+      }
+    }
+  } catch (err) {
+    console.error("[KEY ROTATION] deleteOldKeyMessage error:", err.message);
+  }
+  lastKeyMessageId = null;
+}
+
 async function rotateKey() {
+  await deleteOldKeyMessage();
+
   KEYS.clear();
   const key = genKey();
   KEYS.add(key);
   console.log(`[KEY ROTATION] New key: ${key}`);
+
   if (KEY_CHANNEL_ID) {
     try {
       const ch = await client.channels.fetch(KEY_CHANNEL_ID);
       if (ch && ch.isTextBased()) {
         const embed = new EmbedBuilder()
           .setTitle("🔑 Новый ключ")
-          .setDescription(`Ключ: \`${key}\`\nДействует до следующей ротации (30 мин).`)
+          .setDescription(`Ключ: \`${key}\`\nДействует до следующей ротации (6 часов).`)
           .setColor(0x2ecc71)
           .setTimestamp(new Date());
-        await ch.send({ embeds: [embed] });
+        const sent = await ch.send({ embeds: [embed] });
+        lastKeyMessageId = sent.id;
+        console.log(`[KEY ROTATION] Posted message id ${sent.id}`);
       }
     } catch (err) {
-      console.error("[KEY ROTATION] Failed to send key to channel:", err);
+      console.error("[KEY ROTATION] Failed to send key to channel:", err.message);
     }
   }
+
   scheduleNextRotation();
 }
 
