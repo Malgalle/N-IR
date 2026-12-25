@@ -1,4 +1,4 @@
-import { Client, Events, GatewayIntentBits } from "discord.js";
+import { Client, Events, GatewayIntentBits, SlashCommandBuilder, REST, Routes, EmbedBuilder } from "discord.js";
 import crypto from "crypto";
 
 // ===== KEY STORAGE =====
@@ -10,7 +10,8 @@ const KEYS = new Set([
   "VW-CCCC-3333",
 ]);
 
-// Твой Discord ID (для команд keys/keygen). Узнать: ПКМ по себе → Копировать ID (нужен Developer Mode).
+// Твой Discord ID (ПКМ по себе → Копировать ID; нужен Developer Mode).
+// Пока пусто — команды keys/keygen/keydel доступны всем. Допиши свой ID.
 const OWNER_IDS = new Set([
   // "123456789012345678",
 ]);
@@ -22,9 +23,34 @@ function genKey() {
 }
 
 function isOwner(userId) {
-  if (OWNER_IDS.size === 0) return true; // если ID не задан — разрешаем всем (временно)
+  if (OWNER_IDS.size === 0) return true;
   return OWNER_IDS.has(userId);
 }
+
+// ===== SLASH COMMANDS DEFINITION =====
+const commands = [
+  new SlashCommandBuilder()
+    .setName("ping")
+    .setDescription("Проверить, жив ли бот"),
+  new SlashCommandBuilder()
+    .setName("hello")
+    .setDescription("Приветствие")
+    .addUserOption(opt => opt.setName("user").setDescription("Кого поздороваться").setRequired(false)),
+  new SlashCommandBuilder()
+    .setName("redeem")
+    .setDescription("Проверить ключ")
+    .addStringOption(opt => opt.setName("key").setDescription("Ключ вида VW-XXXX-XXXX").setRequired(true)),
+  new SlashCommandBuilder()
+    .setName("keys")
+    .setDescription("Показать все ключи (только владелец)"),
+  new SlashCommandBuilder()
+    .setName("keygen")
+    .setDescription("Сгенерировать новый ключ (только владелец)"),
+  new SlashCommandBuilder()
+    .setName("keydel")
+    .setDescription("Удалить ключ (только владелец)")
+    .addStringOption(opt => opt.setName("key").setDescription("Ключ для удаления").setRequired(true)),
+].map(cmd => cmd.toJSON());
 
 // ===== BOT =====
 const client = new Client({
@@ -35,81 +61,93 @@ const client = new Client({
   ],
 });
 
-client.once(Events.ClientReady, (c) => {
+client.once(Events.ClientReady, async (c) => {
   console.log(`Logged in as ${c.user.tag}`);
+
+  // Регистрация слэш-команд
+  const token = process.env.DISCORD_TOKEN;
+  const rest = new REST({ version: "10" }).setToken(token);
+  try {
+    await rest.put(Routes.applicationCommands(c.user.id), { body: commands });
+    console.log("Slash commands registered.");
+  } catch (err) {
+    console.error("Failed to register slash commands:", err);
+  }
 });
 
-client.on(Events.MessageCreate, async (msg) => {
-  if (msg.author.bot) return;
-  const content = msg.content.trim();
-  if (!content.startsWith("!")) return;
+client.on(Events.InteractionCreate, async (interaction) => {
+  if (!interaction.isChatInputCommand()) return;
 
-  const [cmd, ...args] = content.slice(1).split(/\s+/);
-  const command = cmd.toLowerCase();
+  const { commandName } = interaction;
 
-  if (command === "ping") {
-    await msg.reply("pong");
+  if (commandName === "ping") {
+    await interaction.reply({ content: "pong", ephemeral: false });
     return;
   }
 
-  if (command === "hello") {
-    await msg.reply(`Привет, ${msg.author.username}!`);
+  if (commandName === "hello") {
+    const target = interaction.options.getUser("user") || interaction.user;
+    await interaction.reply({ content: `Привет, ${target.username}!` });
     return;
   }
 
-  if (command === "redeem") {
-    const key = (args[0] || "").toUpperCase();
+  if (commandName === "redeem") {
+    const key = (interaction.options.getString("key") || "").trim().toUpperCase();
     if (!key) {
-      await msg.reply("Использование: `!redeem VW-XXXX-XXXX`");
+      await interaction.reply({ content: "Укажи ключ: `/redeem key: VW-XXXX-XXXX`", ephemeral: true });
       return;
     }
     if (KEYS.has(key)) {
-      await msg.reply(`✅ Ключ принят: \`${key}\``);
+      await interaction.reply({ content: `✅ Ключ принят: \`${key}\`` });
     } else {
-      await msg.reply(`❌ Ключ не найден: \`${key}\``);
+      await interaction.reply({ content: `❌ Ключ не найден: \`${key}\``, ephemeral: true });
     }
     return;
   }
 
-  if (command === "keys") {
-    if (!isOwner(msg.author.id)) {
-      await msg.reply("⛔ Только для владельца.");
+  if (commandName === "keys") {
+    if (!isOwner(interaction.user.id)) {
+      await interaction.reply({ content: "⛔ Только для владельца.", ephemeral: true });
       return;
     }
     if (KEYS.size === 0) {
-      await msg.reply("Список ключей пуст.");
+      await interaction.reply({ content: "Список ключей пуст.", ephemeral: true });
       return;
     }
-    const list = [...KEYS].map((k) => `\`${k}\``).join("\n");
-    await msg.reply(`Всего ключей: ${KEYS.size}\n${list}`);
+    const lines = [...KEYS].map((k, i) => `${i + 1}. \`${k}\``).join("\n");
+    const embed = new EmbedBuilder()
+      .setTitle(`Ключи (${KEYS.size})`)
+      .setDescription(lines.slice(0, 4000))
+      .setColor(0x5865F2);
+    await interaction.reply({ embeds: [embed], ephemeral: true });
     return;
   }
 
-  if (command === "keygen") {
-    if (!isOwner(msg.author.id)) {
-      await msg.reply("⛔ Только для владельца.");
+  if (commandName === "keygen") {
+    if (!isOwner(interaction.user.id)) {
+      await interaction.reply({ content: "⛔ Только для владельца.", ephemeral: true });
       return;
     }
     const key = genKey();
     KEYS.add(key);
-    await msg.reply(`🔑 Новый ключ: \`${key}\``);
+    await interaction.reply({ content: `🔑 Новый ключ: \`${key}\`` });
     return;
   }
 
-  if (command === "keydel") {
-    if (!isOwner(msg.author.id)) {
-      await msg.reply("⛔ Только для владельца.");
+  if (commandName === "keydel") {
+    if (!isOwner(interaction.user.id)) {
+      await interaction.reply({ content: "⛔ Только для владельца.", ephemeral: true });
       return;
     }
-    const key = (args[0] || "").toUpperCase();
+    const key = (interaction.options.getString("key") || "").trim().toUpperCase();
     if (!key) {
-      await msg.reply("Использование: `!keydel VW-XXXX-XXXX`");
+      await interaction.reply({ content: "Укажи ключ: `/keydel key: VW-XXXX-XXXX`", ephemeral: true });
       return;
     }
     if (KEYS.delete(key)) {
-      await msg.reply(`🗑 Ключ удалён: \`${key}\``);
+      await interaction.reply({ content: `🗑 Ключ удалён: \`${key}\`` });
     } else {
-      await msg.reply(`❌ Ключ не найден: \`${key}\``);
+      await interaction.reply({ content: `❌ Ключ не найден: \`${key}\``, ephemeral: true });
     }
     return;
   }
