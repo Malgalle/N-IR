@@ -1,20 +1,12 @@
 import { Client, Events, GatewayIntentBits, SlashCommandBuilder, REST, Routes, EmbedBuilder } from "discord.js";
 import crypto from "crypto";
+import http from "http";
 
-const KEYS = new Set([
-  "VW-TEST-0001",
-  "VW-TEST-0002",
-  "VW-AAAA-1111",
-  "VW-BBBB-2222",
-  "VW-CCCC-3333",
-]);
-
-const OWNER_IDS = new Set([
-  // "123456789012345678",
-]);
-
+const KEYS = new Set(["VW-TEST-0001"]);
+const OWNER_IDS = new Set([]);
 const KEY_CHANNEL_ID = "1578624857753649303";
 const ROTATION_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 часов
+const PORT = process.env.PORT || 3000;
 
 let lastKeyMessageId = null;
 
@@ -23,30 +15,22 @@ function genKey() {
   const b = crypto.randomBytes(2).toString("hex").toUpperCase();
   return `VW-${a}-${b}`;
 }
-
-function isOwner(userId) {
-  if (OWNER_IDS.size === 0) return true;
-  return OWNER_IDS.has(userId);
-}
+function isOwner(id) { return OWNER_IDS.size === 0 ? true : OWNER_IDS.has(id); }
 
 const commands = [
-  new SlashCommandBuilder().setName("ping").setDescription("Проверить, жив ли бот"),
-  new SlashCommandBuilder().setName("hello").setDescription("Приветствие")
-    .addUserOption(o => o.setName("user").setDescription("Кого поздороваться").setRequired(false)),
+  new SlashCommandBuilder().setName("ping").setDescription("ping"),
+  new SlashCommandBuilder().setName("hello").setDescription("hello")
+    .addUserOption(o => o.setName("user").setDescription("user").setRequired(false)),
   new SlashCommandBuilder().setName("redeem").setDescription("Проверить ключ")
     .addStringOption(o => o.setName("key").setDescription("Ключ").setRequired(true)),
-  new SlashCommandBuilder().setName("keys").setDescription("Показать все ключи"),
-  new SlashCommandBuilder().setName("keygen").setDescription("Сгенерировать новый ключ"),
+  new SlashCommandBuilder().setName("keys").setDescription("Показать ключи"),
+  new SlashCommandBuilder().setName("keygen").setDescription("Новый ключ"),
   new SlashCommandBuilder().setName("keydel").setDescription("Удалить ключ")
     .addStringOption(o => o.setName("key").setDescription("Ключ").setRequired(true)),
 ].map(c => c.toJSON());
 
 const client = new Client({
-  intents: [
-    GatewayIntentBits.Guilds,
-    GatewayIntentBits.GuildMessages,
-    GatewayIntentBits.MessageContent,
-  ],
+  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
 });
 
 async function registerCommands(clientId) {
@@ -54,9 +38,7 @@ async function registerCommands(clientId) {
   try {
     await rest.put(Routes.applicationCommands(clientId), { body: commands });
     console.log("Slash commands registered globally");
-  } catch (err) {
-    console.error("Failed to register slash commands:", err);
-  }
+  } catch (e) { console.error("register err:", e); }
 }
 
 async function deleteOldKeyMessage() {
@@ -65,53 +47,40 @@ async function deleteOldKeyMessage() {
     const ch = await client.channels.fetch(KEY_CHANNEL_ID);
     if (ch && ch.isTextBased()) {
       const msg = await ch.messages.fetch(lastKeyMessageId).catch(() => null);
-      if (msg) {
-        await msg.delete().catch(err => {
-          console.error("[KEY ROTATION] Failed to delete old key message:", err.message);
-        });
-      }
+      if (msg) await msg.delete().catch(e => console.error("del err:", e.message));
     }
-  } catch (err) {
-    console.error("[KEY ROTATION] deleteOldKeyMessage error:", err.message);
-  }
+  } catch (e) { console.error("del old err:", e.message); }
   lastKeyMessageId = null;
 }
 
 async function rotateKey() {
   await deleteOldKeyMessage();
-
   KEYS.clear();
   const key = genKey();
   KEYS.add(key);
-  console.log(`[KEY ROTATION] New key: ${key}`);
-
+  console.log("[KEY ROTATION] New key:", key);
   if (KEY_CHANNEL_ID) {
     try {
       const ch = await client.channels.fetch(KEY_CHANNEL_ID);
       if (ch && ch.isTextBased()) {
         const embed = new EmbedBuilder()
           .setTitle("🔑 Новый ключ")
-          .setDescription(`Ключ: \`${key}\`\nДействует до следующей ротации (6 часов).`)
+          .setDescription(`Ключ: \`${key}\`\nДействует 6 часов.`)
           .setColor(0x2ecc71)
           .setTimestamp(new Date());
         const sent = await ch.send({ embeds: [embed] });
         lastKeyMessageId = sent.id;
-        console.log(`[KEY ROTATION] Posted message id ${sent.id}`);
+        console.log("[KEY ROTATION] Posted", sent.id);
       }
-    } catch (err) {
-      console.error("[KEY ROTATION] Failed to send key to channel:", err.message);
-    }
+    } catch (e) { console.error("[KEY ROTATION] send err:", e.message); }
   }
-
   scheduleNextRotation();
 }
 
 let rotationTimer = null;
 function scheduleNextRotation() {
   if (rotationTimer) clearTimeout(rotationTimer);
-  rotationTimer = setTimeout(() => {
-    rotateKey().catch(err => console.error("rotateKey error:", err));
-  }, ROTATION_INTERVAL_MS);
+  rotationTimer = setTimeout(() => rotateKey().catch(e => console.error("rotate err:", e)), ROTATION_INTERVAL_MS);
 }
 
 client.once(Events.ClientReady, async (c) => {
@@ -123,66 +92,46 @@ client.once(Events.ClientReady, async (c) => {
 client.on(Events.InteractionCreate, async (interaction) => {
   if (!interaction.isChatInputCommand()) return;
   const { commandName } = interaction;
-
   if (commandName === "ping") {
     await interaction.reply({ content: "pong" });
-    return;
-  }
-  if (commandName === "hello") {
+  } else if (commandName === "hello") {
     const target = interaction.options.getUser("user") || interaction.user;
     await interaction.reply({ content: `Привет, ${target.username}!` });
-    return;
-  }
-  if (commandName === "redeem") {
+  } else if (commandName === "redeem") {
     const key = (interaction.options.getString("key") || "").trim().toUpperCase();
-    if (KEYS.has(key)) {
-      await interaction.reply({ content: `✅ Ключ принят: \`${key}\`` });
-    } else {
-      await interaction.reply({ content: `❌ Ключ не найден или истёк.`, ephemeral: true });
-    }
-    return;
-  }
-  if (commandName === "keys") {
-    if (!isOwner(interaction.user.id)) {
-      await interaction.reply({ content: "⛔ Только для владельца.", ephemeral: true });
-      return;
-    }
-    if (KEYS.size === 0) {
-      await interaction.reply({ content: "Список ключей пуст.", ephemeral: true });
-      return;
-    }
-    const lines = [...KEYS].map((k, i) => `${i + 1}. \`${k}\``).join("\n");
+    if (KEYS.has(key)) await interaction.reply({ content: `✅ Ключ принят: \`${key}\`` });
+    else await interaction.reply({ content: "❌ Не найден или истёк.", ephemeral: true });
+  } else if (commandName === "keys") {
+    if (!isOwner(interaction.user.id)) return interaction.reply({ content: "⛔", ephemeral: true });
+    const lines = [...KEYS].map((k, i) => `${i + 1}. \`${k}\``).join("\n") || "пусто";
     await interaction.reply({ content: lines, ephemeral: true });
-    return;
-  }
-  if (commandName === "keygen") {
-    if (!isOwner(interaction.user.id)) {
-      await interaction.reply({ content: "⛔ Только для владельца.", ephemeral: true });
-      return;
-    }
+  } else if (commandName === "keygen") {
+    if (!isOwner(interaction.user.id)) return interaction.reply({ content: "⛔", ephemeral: true });
     const key = genKey();
     KEYS.add(key);
     await interaction.reply({ content: `🔑 Новый ключ: \`${key}\`` });
-    return;
-  }
-  if (commandName === "keydel") {
-    if (!isOwner(interaction.user.id)) {
-      await interaction.reply({ content: "⛔ Только для владельца.", ephemeral: true });
-      return;
-    }
+  } else if (commandName === "keydel") {
+    if (!isOwner(interaction.user.id)) return interaction.reply({ content: "⛔", ephemeral: true });
     const key = (interaction.options.getString("key") || "").trim().toUpperCase();
-    if (KEYS.delete(key)) {
-      await interaction.reply({ content: `🗑 Ключ удалён: \`${key}\`` });
-    } else {
-      await interaction.reply({ content: `❌ Ключ не найден: \`${key}\``, ephemeral: true });
-    }
-    return;
+    if (KEYS.delete(key)) await interaction.reply({ content: `🗑 Удалён: \`${key}\`` });
+    else await interaction.reply({ content: `❌ Не найден: \`${key}\``, ephemeral: true });
   }
 });
 
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, `http://localhost:${PORT}`);
+  if (url.pathname === "/check") {
+    const key = (url.searchParams.get("key") || "").trim().toUpperCase();
+    const valid = KEYS.has(key);
+    res.writeHead(200, { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" });
+    res.end(JSON.stringify({ valid }));
+    return;
+  }
+  res.writeHead(200, { "Content-Type": "text/plain" });
+  res.end("bot alive");
+});
+server.listen(PORT, () => console.log(`HTTP server on ${PORT}`));
+
 const token = process.env.DISCORD_TOKEN;
-if (!token) {
-  console.error("DISCORD_TOKEN is not set");
-  process.exit(1);
-}
+if (!token) { console.error("DISCORD_TOKEN is not set"); process.exit(1); }
 client.login(token);
