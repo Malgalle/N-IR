@@ -6,9 +6,12 @@ const KEYS = new Set(["VW-TEST-0001"]);
 const OWNER_IDS = new Set([]);
 const KEY_CHANNEL_ID = "1578624857753649303";
 const ROTATION_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 часов
+const KEY_TITLE = "🔑 Новый ключ";
+const KEY_RE = /VW-[0-9A-F]{4}-[0-9A-F]{4}/;
 const PORT = process.env.PORT || 3000;
 
 let lastKeyMessageId = null;
+let currentKey = null; // ключ, который выдан сообщением в канале (ротация)
 
 function genKey() {
   const a = crypto.randomBytes(2).toString("hex").toUpperCase();
@@ -58,13 +61,14 @@ async function rotateKey() {
   KEYS.clear();
   const key = genKey();
   KEYS.add(key);
+  currentKey = key;
   console.log("[KEY ROTATION] New key:", key);
   if (KEY_CHANNEL_ID) {
     try {
       const ch = await client.channels.fetch(KEY_CHANNEL_ID);
       if (ch && ch.isTextBased()) {
         const embed = new EmbedBuilder()
-          .setTitle("🔑 Новый ключ")
+          .setTitle(KEY_TITLE)
           .setDescription(`Ключ: \`${key}\`\nДействует 6 часов.`)
           .setColor(0x2ecc71)
           .setTimestamp(new Date());
@@ -74,19 +78,66 @@ async function rotateKey() {
       }
     } catch (e) { console.error("[KEY ROTATION] send err:", e.message); }
   }
-  scheduleNextRotation();
+  scheduleNextRotation(ROTATION_INTERVAL_MS);
 }
 
 let rotationTimer = null;
-function scheduleNextRotation() {
+function scheduleNextRotation(delayMs) {
   if (rotationTimer) clearTimeout(rotationTimer);
-  rotationTimer = setTimeout(() => rotateKey().catch(e => console.error("rotate err:", e)), ROTATION_INTERVAL_MS);
+  rotationTimer = setTimeout(() => rotateKey().catch(e => console.error("rotate err:", e)), Math.max(delayMs, 1000));
+}
+
+// Решает по сообщениям с ключами из канала (от бота), что оставить, а что удалить.
+// entries: [{ createdTimestamp, ... }]. Актуальным считается только самое новое сообщение,
+// и только пока с его создания прошло меньше ROTATION_INTERVAL_MS.
+function planRestore(entries, now) {
+  const sorted = [...entries].sort((a, b) => b.createdTimestamp - a.createdTimestamp);
+  const latest = sorted[0];
+  if (latest && now < latest.createdTimestamp + ROTATION_INTERVAL_MS) {
+    return { keep: latest, remove: sorted.slice(1) };
+  }
+  return { keep: null, remove: sorted };
+}
+
+// Состояние хранится в самом канале: после перезапуска бот находит своё последнее сообщение
+// с ключом и продолжает отсчёт 6 часов от его создания, а не выдаёт новый ключ.
+async function restoreOrRotate() {
+  if (KEY_CHANNEL_ID) {
+    try {
+      const ch = await client.channels.fetch(KEY_CHANNEL_ID);
+      if (ch && ch.isTextBased()) {
+        const fetched = await ch.messages.fetch({ limit: 100 });
+        const entries = [];
+        for (const m of fetched.values()) {
+          const embed = m.embeds[0];
+          if (m.author.id !== client.user.id || !embed || embed.title !== KEY_TITLE) continue;
+          const match = KEY_RE.exec(embed.description || "");
+          if (match) entries.push({ message: m, createdTimestamp: m.createdTimestamp, key: match[0] });
+        }
+        const plan = planRestore(entries, Date.now());
+        for (const e of plan.remove) {
+          await e.message.delete().catch(err => console.error("[KEY RESTORE] del err:", err.message));
+        }
+        if (plan.keep) {
+          KEYS.clear();
+          KEYS.add(plan.keep.key);
+          currentKey = plan.keep.key;
+          lastKeyMessageId = plan.keep.message.id;
+          const left = plan.keep.createdTimestamp + ROTATION_INTERVAL_MS - Date.now();
+          scheduleNextRotation(left);
+          console.log(`[KEY RESTORE] Kept ${plan.keep.key}, next rotation in ${Math.round(left / 60000)} min`);
+          return;
+        }
+      }
+    } catch (e) { console.error("[KEY RESTORE] failed, rotating:", e.message); }
+  }
+  await rotateKey();
 }
 
 client.once(Events.ClientReady, async (c) => {
   console.log(`Logged in as ${c.user.tag}`);
   await registerCommands(c.user.id);
-  await rotateKey();
+  await restoreOrRotate();
 });
 
 client.on(Events.InteractionCreate, async (interaction) => {
@@ -113,8 +164,14 @@ client.on(Events.InteractionCreate, async (interaction) => {
   } else if (commandName === "keydel") {
     if (!isOwner(interaction.user.id)) return interaction.reply({ content: "⛔", ephemeral: true });
     const key = (interaction.options.getString("key") || "").trim().toUpperCase();
-    if (KEYS.delete(key)) await interaction.reply({ content: `🗑 Удалён: \`${key}\`` });
-    else await interaction.reply({ content: `❌ Не найден: \`${key}\``, ephemeral: true });
+    if (KEYS.delete(key)) {
+      if (key === currentKey) {
+        // ключ из канала больше не работает, его сообщение тоже убираем
+        await deleteOldKeyMessage();
+        currentKey = null;
+      }
+      await interaction.reply({ content: `🗑 Удалён: \`${key}\`` });
+    } else await interaction.reply({ content: `❌ Не найден: \`${key}\``, ephemeral: true });
   }
 });
 
