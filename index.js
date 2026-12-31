@@ -7,6 +7,7 @@ import {
   Routes,
   EmbedBuilder,
   MessageFlags,
+  PermissionFlagsBits,
 } from "discord.js";
 
 import crypto from "node:crypto";
@@ -22,20 +23,8 @@ const CONFIG = {
 
 const token = process.env.DISCORD_TOKEN;
 
-const ownerIds = new Set(
-  (process.env.OWNER_IDS || "")
-    .split(",")
-    .map((id) => id.trim())
-    .filter(Boolean),
-);
-
 if (!token) {
   console.error("[CONFIG] DISCORD_TOKEN is not set.");
-  process.exit(1);
-}
-
-if (ownerIds.size === 0) {
-  console.error("[CONFIG] OWNER_IDS is empty.");
   process.exit(1);
 }
 
@@ -96,10 +85,6 @@ const commands = [
     ),
 ].map((command) => command.toJSON());
 
-function isOwner(userId) {
-  return ownerIds.has(userId);
-}
-
 function generateKey() {
   const first = crypto.randomBytes(2)
     .toString("hex")
@@ -112,11 +97,7 @@ function generateKey() {
   return `VW-${first}-${second}`;
 }
 
-function makeEmbed(
-  title,
-  description,
-  color = 0x5865f2,
-) {
+function makeEmbed(title, description, color = 0x5865f2) {
   return new EmbedBuilder()
     .setColor(color)
     .setTitle(title)
@@ -224,9 +205,7 @@ async function rotateKey() {
     );
   }
 
-  scheduleNextRotation(
-    CONFIG.rotationIntervalMs,
-  );
+  scheduleNextRotation(CONFIG.rotationIntervalMs);
 }
 
 function planRestore(entries, now) {
@@ -303,7 +282,6 @@ async function restoreOrRotate() {
 
       if (plan.keep) {
         keys.clear();
-
         keys.add(plan.keep.key);
 
         currentKey = plan.keep.key;
@@ -405,17 +383,14 @@ async function handleInteraction(interaction) {
             valid
               ? "✅ Key accepted"
               : "❌ Invalid key",
-
             valid
               ? "Your access key is valid."
               : "This key was not found or has expired.",
-
             valid
               ? 0x2ecc71
               : 0xe74c3c,
           ),
         ],
-
         flags: valid
           ? undefined
           : MessageFlags.Ephemeral,
@@ -427,11 +402,13 @@ async function handleInteraction(interaction) {
     if (
       ["keys", "keygen", "keydel"].includes(commandName)
     ) {
-      if (!isOwner(interaction.user.id)) {
+      if (
+        !interaction.memberPermissions?.has(
+          PermissionFlagsBits.Administrator,
+        )
+      ) {
         await interaction.reply({
-          content:
-            "⛔ You are not authorized to use this command.",
-
+          content: "⛔ Требуется право Administrator.",
           flags: MessageFlags.Ephemeral,
         });
 
@@ -458,7 +435,6 @@ async function handleInteraction(interaction) {
             description,
           ),
         ],
-
         flags: MessageFlags.Ephemeral,
       });
 
@@ -478,7 +454,6 @@ async function handleInteraction(interaction) {
             0x2ecc71,
           ),
         ],
-
         flags: MessageFlags.Ephemeral,
       });
 
@@ -494,7 +469,6 @@ async function handleInteraction(interaction) {
       if (!keys.delete(key)) {
         await interaction.reply({
           content: `❌ Key \`${key}\` was not found.`,
-
           flags: MessageFlags.Ephemeral,
         });
 
@@ -503,7 +477,6 @@ async function handleInteraction(interaction) {
 
       if (key === currentKey) {
         await deleteCurrentKeyMessage();
-
         currentKey = null;
       }
 
@@ -515,7 +488,6 @@ async function handleInteraction(interaction) {
             0xe67e22,
           ),
         ],
-
         flags: MessageFlags.Ephemeral,
       });
     }
@@ -528,7 +500,6 @@ async function handleInteraction(interaction) {
     const payload = {
       content:
         "⚠️ Something went wrong while processing that command.",
-
       flags: MessageFlags.Ephemeral,
     };
 
@@ -649,7 +620,6 @@ async function shutdown(signal) {
   }
 
   server.close();
-
   client.destroy();
 
   process.exit(0);
