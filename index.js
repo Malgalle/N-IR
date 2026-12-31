@@ -1,194 +1,675 @@
-import { Client, Events, GatewayIntentBits, SlashCommandBuilder, REST, Routes, EmbedBuilder } from "discord.js";
-import crypto from "crypto";
-import http from "http";
+import {
+  Client,
+  Events,
+  GatewayIntentBits,
+  SlashCommandBuilder,
+  REST,
+  Routes,
+  EmbedBuilder,
+  MessageFlags,
+} from "discord.js";
 
-const KEYS = new Set(["VW-TEST-0001"]);
-const OWNER_IDS = new Set([]);
-const KEY_CHANNEL_ID = "1578624857753649303";
-const ROTATION_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 часов
-const KEY_TITLE = "🔑 Новый ключ";
-const KEY_RE = /VW-[0-9A-F]{4}-[0-9A-F]{4}/;
-const PORT = process.env.PORT || 3000;
+import crypto from "node:crypto";
+import http from "node:http";
 
-let lastKeyMessageId = null;
-let currentKey = null; // ключ, который выдан сообщением в канале (ротация)
+const CONFIG = {
+  keyChannelId: process.env.KEY_CHANNEL_ID || "1578624857753649303",
+  rotationIntervalMs: 6 * 60 * 60 * 1000,
+  port: Number(process.env.PORT || 3000),
+  keyTitle: "🔑 Current access key",
+  keyPattern: /VW-[0-9A-F]{4}-[0-9A-F]{4}/,
+};
 
-function genKey() {
-  const a = crypto.randomBytes(2).toString("hex").toUpperCase();
-  const b = crypto.randomBytes(2).toString("hex").toUpperCase();
-  return `VW-${a}-${b}`;
+const token = process.env.DISCORD_TOKEN;
+
+const ownerIds = new Set(
+  (process.env.OWNER_IDS || "")
+    .split(",")
+    .map((id) => id.trim())
+    .filter(Boolean),
+);
+
+if (!token) {
+  console.error("[CONFIG] DISCORD_TOKEN is not set.");
+  process.exit(1);
 }
-function isOwner(id) { return OWNER_IDS.size === 0 ? true : OWNER_IDS.has(id); }
 
-const commands = [
-  new SlashCommandBuilder().setName("ping").setDescription("ping"),
-  new SlashCommandBuilder().setName("hello").setDescription("hello")
-    .addUserOption(o => o.setName("user").setDescription("user").setRequired(false)),
-  new SlashCommandBuilder().setName("redeem").setDescription("Проверить ключ")
-    .addStringOption(o => o.setName("key").setDescription("Ключ").setRequired(true)),
-  new SlashCommandBuilder().setName("keys").setDescription("Показать ключи"),
-  new SlashCommandBuilder().setName("keygen").setDescription("Новый ключ"),
-  new SlashCommandBuilder().setName("keydel").setDescription("Удалить ключ")
-    .addStringOption(o => o.setName("key").setDescription("Ключ").setRequired(true)),
-].map(c => c.toJSON());
+if (ownerIds.size === 0) {
+  console.error("[CONFIG] OWNER_IDS is empty.");
+  process.exit(1);
+}
+
+const keys = new Set(["VW-TEST-0001"]);
+
+let currentKey = null;
+let lastKeyMessageId = null;
+let rotationTimer = null;
 
 const client = new Client({
-  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMessages,
+  ],
 });
 
-async function registerCommands(clientId) {
-  const rest = new REST({ version: "10" }).setToken(process.env.DISCORD_TOKEN);
-  try {
-    await rest.put(Routes.applicationCommands(clientId), { body: commands });
-    console.log("Slash commands registered globally");
-  } catch (e) { console.error("register err:", e); }
+const commands = [
+  new SlashCommandBuilder()
+    .setName("ping")
+    .setDescription("Check whether the bot is responding"),
+
+  new SlashCommandBuilder()
+    .setName("hello")
+    .setDescription("Say hello to a user")
+    .addUserOption((option) =>
+      option
+        .setName("user")
+        .setDescription("User to greet")
+        .setRequired(false),
+    ),
+
+  new SlashCommandBuilder()
+    .setName("redeem")
+    .setDescription("Validate an access key")
+    .addStringOption((option) =>
+      option
+        .setName("key")
+        .setDescription("Your access key")
+        .setRequired(true),
+    ),
+
+  new SlashCommandBuilder()
+    .setName("keys")
+    .setDescription("List active access keys"),
+
+  new SlashCommandBuilder()
+    .setName("keygen")
+    .setDescription("Generate a new access key"),
+
+  new SlashCommandBuilder()
+    .setName("keydel")
+    .setDescription("Delete an access key")
+    .addStringOption((option) =>
+      option
+        .setName("key")
+        .setDescription("Key to delete")
+        .setRequired(true),
+    ),
+].map((command) => command.toJSON());
+
+function isOwner(userId) {
+  return ownerIds.has(userId);
 }
 
-async function deleteOldKeyMessage() {
-  if (!lastKeyMessageId || !KEY_CHANNEL_ID) return;
+function generateKey() {
+  const first = crypto.randomBytes(2)
+    .toString("hex")
+    .toUpperCase();
+
+  const second = crypto.randomBytes(2)
+    .toString("hex")
+    .toUpperCase();
+
+  return `VW-${first}-${second}`;
+}
+
+function makeEmbed(
+  title,
+  description,
+  color = 0x5865f2,
+) {
+  return new EmbedBuilder()
+    .setColor(color)
+    .setTitle(title)
+    .setDescription(description)
+    .setFooter({
+      text: "VW Access • Key Management",
+    })
+    .setTimestamp();
+}
+
+async function getKeyChannel() {
+  if (!CONFIG.keyChannelId) return null;
+
+  const channel = await client.channels.fetch(
+    CONFIG.keyChannelId,
+  );
+
+  return channel?.isTextBased() && "send" in channel
+    ? channel
+    : null;
+}
+
+async function deleteCurrentKeyMessage() {
+  if (!lastKeyMessageId) return;
+
   try {
-    const ch = await client.channels.fetch(KEY_CHANNEL_ID);
-    if (ch && ch.isTextBased()) {
-      const msg = await ch.messages.fetch(lastKeyMessageId).catch(() => null);
-      if (msg) await msg.delete().catch(e => console.error("del err:", e.message));
+    const channel = await getKeyChannel();
+
+    if (channel && "messages" in channel) {
+      const message = await channel.messages
+        .fetch(lastKeyMessageId)
+        .catch(() => null);
+
+      if (message) {
+        await message.delete().catch((error) => {
+          console.error(
+            "[KEY] Could not delete old key message:",
+            error.message,
+          );
+        });
+      }
     }
-  } catch (e) { console.error("del old err:", e.message); }
-  lastKeyMessageId = null;
+  } catch (error) {
+    console.error(
+      "[KEY] Message cleanup failed:",
+      error.message,
+    );
+  } finally {
+    lastKeyMessageId = null;
+  }
+}
+
+function scheduleNextRotation(delayMs) {
+  if (rotationTimer) {
+    clearTimeout(rotationTimer);
+  }
+
+  rotationTimer = setTimeout(() => {
+    rotateKey().catch((error) =>
+      console.error("[ROTATION] Failed:", error),
+    );
+  }, Math.max(1000, delayMs));
+
+  rotationTimer.unref?.();
 }
 
 async function rotateKey() {
-  await deleteOldKeyMessage();
-  KEYS.clear();
-  const key = genKey();
-  KEYS.add(key);
+  await deleteCurrentKeyMessage();
+
+  keys.clear();
+
+  const key = generateKey();
+
+  keys.add(key);
   currentKey = key;
-  console.log("[KEY ROTATION] New key:", key);
-  if (KEY_CHANNEL_ID) {
-    try {
-      const ch = await client.channels.fetch(KEY_CHANNEL_ID);
-      if (ch && ch.isTextBased()) {
-        const embed = new EmbedBuilder()
-          .setTitle(KEY_TITLE)
-          .setDescription(`Ключ: \`${key}\`\nДействует 6 часов.`)
-          .setColor(0x2ecc71)
-          .setTimestamp(new Date());
-        const sent = await ch.send({ embeds: [embed] });
-        lastKeyMessageId = sent.id;
-        console.log("[KEY ROTATION] Posted", sent.id);
-      }
-    } catch (e) { console.error("[KEY ROTATION] send err:", e.message); }
+
+  try {
+    const channel = await getKeyChannel();
+
+    if (channel) {
+      const message = await channel.send({
+        embeds: [
+          makeEmbed(
+            CONFIG.keyTitle,
+            `Your new access key:\n\`\`\`${key}\`\`\`\nThis key expires in **6 hours**.`,
+            0x2ecc71,
+          ),
+        ],
+      });
+
+      lastKeyMessageId = message.id;
+
+      console.log(
+        `[ROTATION] New key posted. Message ID: ${message.id}`,
+      );
+    } else {
+      console.warn(
+        "[ROTATION] Key channel is unavailable.",
+      );
+    }
+  } catch (error) {
+    console.error(
+      "[ROTATION] Could not post key:",
+      error.message,
+    );
   }
-  scheduleNextRotation(ROTATION_INTERVAL_MS);
+
+  scheduleNextRotation(
+    CONFIG.rotationIntervalMs,
+  );
 }
 
-let rotationTimer = null;
-function scheduleNextRotation(delayMs) {
-  if (rotationTimer) clearTimeout(rotationTimer);
-  rotationTimer = setTimeout(() => rotateKey().catch(e => console.error("rotate err:", e)), Math.max(delayMs, 1000));
-}
-
-// Решает по сообщениям с ключами из канала (от бота), что оставить, а что удалить.
-// entries: [{ createdTimestamp, ... }]. Актуальным считается только самое новое сообщение,
-// и только пока с его создания прошло меньше ROTATION_INTERVAL_MS.
 function planRestore(entries, now) {
-  const sorted = [...entries].sort((a, b) => b.createdTimestamp - a.createdTimestamp);
+  const sorted = [...entries].sort(
+    (a, b) => b.createdTimestamp - a.createdTimestamp,
+  );
+
   const latest = sorted[0];
-  if (latest && now < latest.createdTimestamp + ROTATION_INTERVAL_MS) {
-    return { keep: latest, remove: sorted.slice(1) };
+
+  if (
+    latest &&
+    now < latest.createdTimestamp + CONFIG.rotationIntervalMs
+  ) {
+    return {
+      keep: latest,
+      remove: sorted.slice(1),
+    };
   }
-  return { keep: null, remove: sorted };
+
+  return {
+    keep: null,
+    remove: sorted,
+  };
 }
 
-// Состояние хранится в самом канале: после перезапуска бот находит своё последнее сообщение
-// с ключом и продолжает отсчёт 6 часов от его создания, а не выдаёт новый ключ.
 async function restoreOrRotate() {
-  if (KEY_CHANNEL_ID) {
-    try {
-      const ch = await client.channels.fetch(KEY_CHANNEL_ID);
-      if (ch && ch.isTextBased()) {
-        const fetched = await ch.messages.fetch({ limit: 100 });
-        const entries = [];
-        for (const m of fetched.values()) {
-          const embed = m.embeds[0];
-          if (m.author.id !== client.user.id || !embed || embed.title !== KEY_TITLE) continue;
-          const match = KEY_RE.exec(embed.description || "");
-          if (match) entries.push({ message: m, createdTimestamp: m.createdTimestamp, key: match[0] });
+  try {
+    const channel = await getKeyChannel();
+
+    if (channel && "messages" in channel) {
+      const messages = await channel.messages.fetch({
+        limit: 100,
+      });
+
+      const entries = [];
+
+      for (const message of messages.values()) {
+        const embed = message.embeds[0];
+
+        if (
+          message.author.id !== client.user.id ||
+          !embed ||
+          embed.title !== CONFIG.keyTitle
+        ) {
+          continue;
         }
-        const plan = planRestore(entries, Date.now());
-        for (const e of plan.remove) {
-          await e.message.delete().catch(err => console.error("[KEY RESTORE] del err:", err.message));
-        }
-        if (plan.keep) {
-          KEYS.clear();
-          KEYS.add(plan.keep.key);
-          currentKey = plan.keep.key;
-          lastKeyMessageId = plan.keep.message.id;
-          const left = plan.keep.createdTimestamp + ROTATION_INTERVAL_MS - Date.now();
-          scheduleNextRotation(left);
-          console.log(`[KEY RESTORE] Kept ${plan.keep.key}, next rotation in ${Math.round(left / 60000)} min`);
-          return;
+
+        const match = CONFIG.keyPattern.exec(
+          embed.description || "",
+        );
+
+        if (match) {
+          entries.push({
+            message,
+            createdTimestamp: message.createdTimestamp,
+            key: match[0],
+          });
         }
       }
-    } catch (e) { console.error("[KEY RESTORE] failed, rotating:", e.message); }
+
+      const plan = planRestore(
+        entries,
+        Date.now(),
+      );
+
+      for (const entry of plan.remove) {
+        await entry.message.delete().catch((error) => {
+          console.error(
+            "[RESTORE] Could not remove stale message:",
+            error.message,
+          );
+        });
+      }
+
+      if (plan.keep) {
+        keys.clear();
+
+        keys.add(plan.keep.key);
+
+        currentKey = plan.keep.key;
+        lastKeyMessageId = plan.keep.message.id;
+
+        const remaining =
+          plan.keep.createdTimestamp +
+          CONFIG.rotationIntervalMs -
+          Date.now();
+
+        scheduleNextRotation(remaining);
+
+        console.log(
+          `[RESTORE] Existing key restored; rotation in ${Math.ceil(
+            remaining / 60000,
+          )} minutes.`,
+        );
+
+        return;
+      }
+    }
+  } catch (error) {
+    console.error(
+      "[RESTORE] Could not restore key:",
+      error.message,
+    );
   }
+
   await rotateKey();
 }
 
-client.once(Events.ClientReady, async (c) => {
-  console.log(`Logged in as ${c.user.tag}`);
-  await registerCommands(c.user.id);
-  await restoreOrRotate();
-});
+async function registerCommands(applicationId) {
+  const rest = new REST({
+    version: "10",
+  }).setToken(token);
 
-client.on(Events.InteractionCreate, async (interaction) => {
+  await rest.put(
+    Routes.applicationCommands(applicationId),
+    {
+      body: commands,
+    },
+  );
+
+  console.log(
+    "[COMMANDS] Global slash commands registered.",
+  );
+}
+
+async function handleInteraction(interaction) {
   if (!interaction.isChatInputCommand()) return;
+
   const { commandName } = interaction;
-  if (commandName === "ping") {
-    await interaction.reply({ content: "pong" });
-  } else if (commandName === "hello") {
-    const target = interaction.options.getUser("user") || interaction.user;
-    await interaction.reply({ content: `Привет, ${target.username}!` });
-  } else if (commandName === "redeem") {
-    const key = (interaction.options.getString("key") || "").trim().toUpperCase();
-    if (KEYS.has(key)) await interaction.reply({ content: `✅ Ключ принят: \`${key}\`` });
-    else await interaction.reply({ content: "❌ Не найден или истёк.", ephemeral: true });
-  } else if (commandName === "keys") {
-    if (!isOwner(interaction.user.id)) return interaction.reply({ content: "⛔", ephemeral: true });
-    const lines = [...KEYS].map((k, i) => `${i + 1}. \`${k}\``).join("\n") || "пусто";
-    await interaction.reply({ content: lines, ephemeral: true });
-  } else if (commandName === "keygen") {
-    if (!isOwner(interaction.user.id)) return interaction.reply({ content: "⛔", ephemeral: true });
-    const key = genKey();
-    KEYS.add(key);
-    await interaction.reply({ content: `🔑 Новый ключ: \`${key}\`` });
-  } else if (commandName === "keydel") {
-    if (!isOwner(interaction.user.id)) return interaction.reply({ content: "⛔", ephemeral: true });
-    const key = (interaction.options.getString("key") || "").trim().toUpperCase();
-    if (KEYS.delete(key)) {
+
+  try {
+    if (commandName === "ping") {
+      const latency = Math.round(client.ws.ping);
+
+      await interaction.reply({
+        embeds: [
+          makeEmbed(
+            "🏓 Pong!",
+            `Gateway latency: **${latency} ms**`,
+            0x2ecc71,
+          ),
+        ],
+      });
+
+      return;
+    }
+
+    if (commandName === "hello") {
+      const user =
+        interaction.options.getUser("user") ||
+        interaction.user;
+
+      await interaction.reply({
+        embeds: [
+          makeEmbed(
+            "👋 Hello!",
+            `Welcome, **${user.username}**!`,
+          ),
+        ],
+      });
+
+      return;
+    }
+
+    if (commandName === "redeem") {
+      const key = interaction.options
+        .getString("key", true)
+        .trim()
+        .toUpperCase();
+
+      const valid = keys.has(key);
+
+      await interaction.reply({
+        embeds: [
+          makeEmbed(
+            valid
+              ? "✅ Key accepted"
+              : "❌ Invalid key",
+
+            valid
+              ? "Your access key is valid."
+              : "This key was not found or has expired.",
+
+            valid
+              ? 0x2ecc71
+              : 0xe74c3c,
+          ),
+        ],
+
+        flags: valid
+          ? undefined
+          : MessageFlags.Ephemeral,
+      });
+
+      return;
+    }
+
+    if (
+      ["keys", "keygen", "keydel"].includes(commandName)
+    ) {
+      if (!isOwner(interaction.user.id)) {
+        await interaction.reply({
+          content:
+            "⛔ You are not authorized to use this command.",
+
+          flags: MessageFlags.Ephemeral,
+        });
+
+        return;
+      }
+    }
+
+    if (commandName === "keys") {
+      const list = [...keys];
+
+      const description = list.length
+        ? list
+            .map(
+              (key, index) =>
+                `**${index + 1}.** \`${key}\``,
+            )
+            .join("\n")
+        : "There are no active keys.";
+
+      await interaction.reply({
+        embeds: [
+          makeEmbed(
+            "🔐 Active keys",
+            description,
+          ),
+        ],
+
+        flags: MessageFlags.Ephemeral,
+      });
+
+      return;
+    }
+
+    if (commandName === "keygen") {
+      const key = generateKey();
+
+      keys.add(key);
+
+      await interaction.reply({
+        embeds: [
+          makeEmbed(
+            "🔑 Key generated",
+            `New key:\n\`\`\`${key}\`\`\``,
+            0x2ecc71,
+          ),
+        ],
+
+        flags: MessageFlags.Ephemeral,
+      });
+
+      return;
+    }
+
+    if (commandName === "keydel") {
+      const key = interaction.options
+        .getString("key", true)
+        .trim()
+        .toUpperCase();
+
+      if (!keys.delete(key)) {
+        await interaction.reply({
+          content: `❌ Key \`${key}\` was not found.`,
+
+          flags: MessageFlags.Ephemeral,
+        });
+
+        return;
+      }
+
       if (key === currentKey) {
-        // ключ из канала больше не работает, его сообщение тоже убираем
-        await deleteOldKeyMessage();
+        await deleteCurrentKeyMessage();
+
         currentKey = null;
       }
-      await interaction.reply({ content: `🗑 Удалён: \`${key}\`` });
-    } else await interaction.reply({ content: `❌ Не найден: \`${key}\``, ephemeral: true });
-  }
-});
 
-const server = http.createServer((req, res) => {
-  const url = new URL(req.url, `http://localhost:${PORT}`);
-  if (url.pathname === "/check") {
-    const key = (url.searchParams.get("key") || "").trim().toUpperCase();
-    const valid = KEYS.has(key);
-    res.writeHead(200, { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" });
-    res.end(JSON.stringify({ valid }));
-    return;
-  }
-  res.writeHead(200, { "Content-Type": "text/plain" });
-  res.end("bot alive");
-});
-server.listen(PORT, () => console.log(`HTTP server on ${PORT}`));
+      await interaction.reply({
+        embeds: [
+          makeEmbed(
+            "🗑️ Key deleted",
+            `The key \`${key}\` has been removed.`,
+            0xe67e22,
+          ),
+        ],
 
-const token = process.env.DISCORD_TOKEN;
-if (!token) { console.error("DISCORD_TOKEN is not set"); process.exit(1); }
-client.login(token);
+        flags: MessageFlags.Ephemeral,
+      });
+    }
+  } catch (error) {
+    console.error(
+      `[COMMAND:${commandName}]`,
+      error,
+    );
+
+    const payload = {
+      content:
+        "⚠️ Something went wrong while processing that command.",
+
+      flags: MessageFlags.Ephemeral,
+    };
+
+    if (
+      interaction.replied ||
+      interaction.deferred
+    ) {
+      await interaction.followUp(payload).catch(() => {});
+    } else {
+      await interaction.reply(payload).catch(() => {});
+    }
+  }
+}
+
+client.once(
+  Events.ClientReady,
+  async (readyClient) => {
+    console.log(
+      `[DISCORD] Logged in as ${readyClient.user.tag}`,
+    );
+
+    try {
+      await registerCommands(readyClient.user.id);
+    } catch (error) {
+      console.error(
+        "[COMMANDS] Registration failed:",
+        error,
+      );
+    }
+
+    await restoreOrRotate();
+  },
+);
+
+client.on(
+  Events.InteractionCreate,
+  handleInteraction,
+);
+
+const server = http.createServer(
+  (request, response) => {
+    const url = new URL(
+      request.url || "/",
+      `http://localhost:${CONFIG.port}`,
+    );
+
+    if (
+      url.pathname === "/health" ||
+      url.pathname === "/"
+    ) {
+      response.writeHead(200, {
+        "Content-Type": "application/json",
+      });
+
+      response.end(
+        JSON.stringify({
+          status: "ok",
+          discordReady: client.isReady(),
+          uptimeSeconds: Math.floor(
+            process.uptime(),
+          ),
+        }),
+      );
+
+      return;
+    }
+
+    if (url.pathname === "/check") {
+      const key = (
+        url.searchParams.get("key") || ""
+      )
+        .trim()
+        .toUpperCase();
+
+      response.writeHead(200, {
+        "Content-Type": "application/json",
+        "Access-Control-Allow-Origin": "*",
+      });
+
+      response.end(
+        JSON.stringify({
+          valid: keys.has(key),
+        }),
+      );
+
+      return;
+    }
+
+    response.writeHead(404, {
+      "Content-Type": "application/json",
+    });
+
+    response.end(
+      JSON.stringify({
+        error: "Not found",
+      }),
+    );
+  },
+);
+
+server.listen(
+  CONFIG.port,
+  "0.0.0.0",
+  () => {
+    console.log(
+      `[HTTP] Health server listening on port ${CONFIG.port}`,
+    );
+  },
+);
+
+async function shutdown(signal) {
+  console.log(
+    `[SHUTDOWN] Received ${signal}; closing services...`,
+  );
+
+  if (rotationTimer) {
+    clearTimeout(rotationTimer);
+  }
+
+  server.close();
+
+  client.destroy();
+
+  process.exit(0);
+}
+
+process.once(
+  "SIGINT",
+  () => shutdown("SIGINT"),
+);
+
+process.once(
+  "SIGTERM",
+  () => shutdown("SIGTERM"),
+);
+
+client.login(token).catch((error) => {
+  console.error(
+    "[DISCORD] Login failed:",
+    error,
+  );
+
+  process.exit(1);
+});
