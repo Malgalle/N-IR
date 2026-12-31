@@ -16,7 +16,7 @@ import http from "node:http";
 const CONFIG = {
   keyChannelId: process.env.KEY_CHANNEL_ID || "1578624857753649303",
   rotationIntervalMs: 6 * 60 * 60 * 1000,
-  port: Number(process.env.PORT || 3000),
+  port: Number(process.env.SERVER_PORT || process.env.PORT || 3000),
   keyTitle: "🔑 Current access key",
   keyPattern: /VW-[0-9A-F]{4}-[0-9A-F]{4}/,
 };
