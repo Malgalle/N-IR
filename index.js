@@ -1,3 +1,4 @@
+
 import {
   Client,
   Events,
@@ -539,73 +540,118 @@ client.on(
   handleInteraction,
 );
 
-const server = http.createServer(
-  (request, response) => {
-    const url = new URL(
-      request.url || "/",
-      `http://localhost:${CONFIG.port}`,
-    );
+// HTTP API
 
-    if (
-      url.pathname === "/health" ||
-      url.pathname === "/"
-    ) {
-      response.writeHead(200, {
-        "Content-Type": "application/json",
-      });
+const server = http.createServer(async (request, response) => {
+  const url = new URL(
+    request.url || "/",
+    "http://localhost",
+  );
 
-      response.end(
-        JSON.stringify({
-          status: "ok",
-          discordReady: client.isReady(),
-          uptimeSeconds: Math.floor(
-            process.uptime(),
-          ),
-        }),
-      );
+  response.setHeader("Access-Control-Allow-Origin", "*");
+  response.setHeader(
+    "Access-Control-Allow-Methods",
+    "GET, POST, OPTIONS",
+  );
+  response.setHeader(
+    "Access-Control-Allow-Headers",
+    "Content-Type",
+  );
+  response.setHeader(
+    "Content-Type",
+    "application/json; charset=utf-8",
+  );
 
-      return;
+  if (request.method === "OPTIONS") {
+    response.writeHead(204);
+    response.end();
+    return;
+  }
+
+  if (
+    url.pathname === "/" ||
+    url.pathname === "/health"
+  ) {
+    response.writeHead(200);
+    response.end(JSON.stringify({
+      status: "ok",
+      discordReady: client.isReady(),
+      uptimeSeconds: Math.floor(process.uptime()),
+    }));
+    return;
+  }
+
+  if (url.pathname === "/check") {
+    let key = url.searchParams.get("key") || "";
+
+    if (request.method === "POST") {
+      let body = "";
+
+      try {
+        for await (const chunk of request) {
+          body += chunk.toString();
+
+          if (body.length > 10000) {
+            response.writeHead(413);
+            response.end(JSON.stringify({
+              valid: false,
+              error: "Request too large",
+            }));
+            return;
+          }
+        }
+
+        const contentType =
+          request.headers["content-type"] || "";
+
+        if (contentType.includes("application/json")) {
+          const data = JSON.parse(body);
+          key = data.key || data.license || data.code || "";
+        } else {
+          const data = new URLSearchParams(body);
+          key = data.get("key") ||
+                data.get("license") ||
+                data.get("code") || "";
+        }
+      } catch {
+        response.writeHead(400);
+        response.end(JSON.stringify({
+          valid: false,
+          error: "Invalid request",
+        }));
+        return;
+      }
     }
 
-    if (url.pathname === "/check") {
-      const key = (
-        url.searchParams.get("key") || ""
-      )
-        .trim()
-        .toUpperCase();
+    key = String(key).trim().toUpperCase();
 
-      response.writeHead(200, {
-        "Content-Type": "application/json",
-        "Access-Control-Allow-Origin": "*",
-      });
+    const valid = keys.has(key);
 
-      response.end(
-        JSON.stringify({
-          valid: keys.has(key),
-        }),
-      );
-
-      return;
-    }
-
-    response.writeHead(404, {
-      "Content-Type": "application/json",
-    });
-
-    response.end(
-      JSON.stringify({
-        error: "Not found",
-      }),
+    console.log(
+      `[CHECK] Verification request: ${valid ? "VALID" : "INVALID"}`
     );
-  },
-);
+
+    response.writeHead(200);
+    response.end(JSON.stringify({
+      valid,
+      status: valid ? "valid" : "invalid",
+    }));
+
+    return;
+  }
+
+  response.writeHead(404);
+  response.end(JSON.stringify({
+    error: "Not found",
+  }));
+});
 
 server.listen(
   CONFIG.port,
   "0.0.0.0",
   () => {
     console.log(
-      `[HTTP] Health server listening on port ${CONFIG.port}`,
+      `[HTTP] Server listening on port ${CONFIG.port}`,
     );
   },
 );
